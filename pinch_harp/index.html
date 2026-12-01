@@ -1,0 +1,942 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>指尖琴 · PINCH HARP</title>
+<style>
+    :root {
+        --bg: #070914;
+        --text: #eef1ff;
+        --muted: #8b93b8;
+        --lead: #ffb347;
+        --bass: #5fd4ff;
+    }
+    html, body { margin: 0; height: 100%; overflow: hidden; background: var(--bg); color: var(--text); font-family: -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+    #stage { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+    #camera_video { position: fixed; width: 1px; height: 1px; opacity: 0; pointer-events: none; }
+    #top_bar { position: fixed; top: calc(10px + env(safe-area-inset-top)); left: 12px; right: 12px; display: flex; align-items: center; gap: 8px; pointer-events: none; }
+    #top_bar .brand { font-weight: 700; letter-spacing: 1px; font-size: 15px; }
+    #top_bar .brand small { margin-left: 6px; font-weight: 500; font-size: 11px; color: var(--muted); letter-spacing: 2px; }
+    #mode_label { margin-left: auto; font-size: 12px; color: var(--muted); }
+    #top_bar button { pointer-events: auto; }
+    button { font: inherit; font-size: 13px; color: var(--text); background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 16px; padding: 5px 12px; cursor: pointer; }
+    button:hover { background: rgba(255, 255, 255, 0.14); }
+    button[aria-pressed="true"] { background: rgba(255, 179, 71, 0.22); border-color: var(--lead); }
+    #hint { position: fixed; left: 0; right: 0; bottom: calc(14px + env(safe-area-inset-bottom)); text-align: center; font-size: 13px; color: var(--muted); pointer-events: none; padding: 0 16px; }
+    #start_panel { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 24px; background: radial-gradient(ellipse at center, rgba(7, 9, 20, 0.55), rgba(7, 9, 20, 0.88)); }
+    #start_panel h1 { margin: 0; font-size: clamp(44px, 12vw, 76px); letter-spacing: 6px; font-weight: 800; text-shadow: 0 0 30px rgba(255, 179, 71, 0.45); }
+    #start_panel .en { margin-top: 4px; font-size: 13px; letter-spacing: 6px; color: var(--lead); }
+    #start_panel p { margin: 18px 0 0; max-width: 340px; font-size: 15px; line-height: 1.7; color: #c9cfee; }
+    #start_panel .actions { margin-top: 26px; display: flex; gap: 12px; flex-wrap: wrap; justify-content: center; }
+    #start_panel .actions button { font-size: 16px; padding: 10px 22px; border-radius: 24px; }
+    #start_panel .actions .primary { background: var(--lead); color: #1b1206; border-color: var(--lead); font-weight: 700; }
+    #start_note { min-height: 1.7em; font-size: 13px !important; color: var(--muted) !important; }
+    #pause_mask { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; font-size: 22px; background: rgba(7, 9, 20, 0.6); }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<video id="camera_video" playsinline muted></video>
+<div id="top_bar">
+    <span class="brand">指尖琴<small>PINCH HARP</small></span>
+    <span id="mode_label">自动演示</span>
+    <button id="camera_btn" type="button">摄像头</button>
+    <button id="mute_btn" type="button" aria-pressed="false">静音</button>
+</div>
+<div id="hint">拇指和食指捏一下就弹一个音 · 捏住上下划能连奏</div>
+<div id="start_panel">
+    <h1>指尖琴</h1>
+    <div class="en">PINCH HARP</div>
+    <p>对着摄像头，用拇指和食指捏一下，就从指尖弹出一个音。<br>屏幕上一根根弦就是音阶，左手低音，右手旋律。</p>
+    <div class="actions">
+        <button id="start_camera_btn" class="primary" type="button">打开摄像头开始</button>
+        <button id="start_demo_btn" type="button">看自动演示</button>
+    </div>
+    <p id="start_note"></p>
+</div>
+<div id="pause_mask">暂停 · 点一下继续</div>
+<script>
+// ---------- 常量 ----------
+const VENDOR_DIR = '../vendor/mediapipe';
+// 13 根弦：F 大调五声音阶（F G A C D），从 C3 到 F5
+const NOTE_MIDI = [48, 50, 53, 55, 57, 60, 62, 65, 67, 69, 72, 74, 77];
+const NOTE_NAMES = ['C', 'Db', 'D', 'Eb', 'E', 'F', 'Gb', 'G', 'Ab', 'A', 'Bb', 'B'];
+const NOTE_COUNT = NOTE_MIDI.length;
+const PLAY_TOP = 0.15;
+const PLAY_BOTTOM = 0.85;
+const PINCH_ON = 0.32;
+const PINCH_OFF = 0.45;
+const SMOOTHING = 0.6;
+const MISSING_FRAMES_LIMIT = 4;
+const MAX_PARTICLES = 700;
+const TRAIL_LENGTH = 22;
+const ROLE_COLORS = { lead: '255,179,71', bass: '95,212,255', touch: '255,236,190' };
+const HAND_EDGES = [[0, 1], [1, 2], [2, 3], [3, 4], [0, 5], [5, 6], [6, 7], [7, 8], [5, 9], [9, 10], [10, 11], [11, 12], [9, 13], [13, 14], [14, 15], [15, 16], [13, 17], [17, 18], [18, 19], [19, 20], [0, 17]];
+// 演示用的手：张开和捏合两套关节点（单位是手掌长度，手腕在原点，向上为负）
+const OPEN_HAND = [[0, 0], [-0.32, -0.14], [-0.56, -0.34], [-0.72, -0.54], [-0.84, -0.74], [-0.26, -0.9], [-0.3, -1.24], [-0.32, -1.48], [-0.34, -1.7], [0, -0.94], [0, -1.32], [0, -1.58], [0, -1.82], [0.22, -0.88], [0.26, -1.2], [0.28, -1.42], [0.3, -1.62], [0.42, -0.76], [0.5, -1.0], [0.55, -1.17], [0.58, -1.32]];
+const PINCH_HAND = [[0, 0], [-0.32, -0.14], [-0.52, -0.4], [-0.6, -0.66], [-0.6, -0.92], [-0.26, -0.9], [-0.36, -1.18], [-0.5, -1.16], [-0.6, -0.98], [0, -0.94], [0, -1.3], [-0.02, -1.52], [-0.04, -1.7], [0.22, -0.88], [0.25, -1.18], [0.26, -1.38], [0.27, -1.55], [0.42, -0.76], [0.5, -1.0], [0.55, -1.17], [0.58, -1.32]];
+const PINCH_POINT_OFFSET = [-0.6, -0.95];
+const DEMO_BPM = 76;
+// 演示曲：江苏民歌《茉莉花》前四句（公有领域），简谱 1=F，每项是 [音, 拍数]
+const DEGREE_LANES = { '5,': 5, '6,': 6, '1': 7, '2': 8, '3': 9, '5': 10, '6': 11, "1'": 12 };
+const JASMINE_OPENING = [['3', 1], ['3', 0.5], ['5', 0.5], ['6', 0.5], ["1'", 0.5], ["1'", 0.5], ['6', 0.5], ['5', 1], ['5', 0.5], ['6', 0.5], ['5', 2]];
+const JASMINE_MELODY = [
+    ...JASMINE_OPENING,
+    ...JASMINE_OPENING,
+    ['5', 1], ['5', 1], ['5', 1], ['3', 0.5], ['5', 0.5], ['6', 1], ['6', 1], ['5', 2],
+    ['3', 1], ['2', 0.5], ['3', 0.5], ['5', 0.5], ['3', 0.5], ['2', 1], ['1', 1], ['1', 0.5], ['2', 0.5], ['1', 2],
+];
+// 低音每小节（2 拍）弹根音和五音；和弦按旋律配：F、Dm、C
+const BASS_CHORDS = ['F', 'Dm', 'C', 'C', 'F', 'Dm', 'C', 'F', 'C', 'F', 'Dm', 'C', 'F', 'C', 'F', 'F', 'F'];
+const CHORD_LANES = { F: [2, 5], Dm: [1, 4], C: [0, 3] };
+
+function build_lead_score() {
+    const score = [];
+    let beat = 0;
+    for (const [degree, beats] of JASMINE_MELODY) {
+        score.push({ beat, lane: DEGREE_LANES[degree] });
+        beat += beats;
+    }
+    // 曲末捏住从 F4 一路划到 F5 收尾
+    score.push({ beat, lane: 7, to: 12, beats: 1 });
+    return score;
+}
+
+function build_bass_score() {
+    const score = [];
+    BASS_CHORDS.forEach((chord, bar) => {
+        const [root, fifth] = CHORD_LANES[chord];
+        score.push({ beat: bar * 2, lane: root });
+        if (bar < BASS_CHORDS.length - 1) {
+            score.push({ beat: bar * 2 + 1, lane: fifth });
+        }
+    });
+    return score;
+}
+
+// 带 to 的是捏住划过多根弦的连奏
+const DEMO_LEAD = build_lead_score();
+const DEMO_BASS = build_bass_score();
+const DEMO_LOOP_BEATS = BASS_CHORDS.length * 2;
+
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const video = document.getElementById('camera_video');
+const start_panel = document.getElementById('start_panel');
+const start_note = document.getElementById('start_note');
+const mode_label = document.getElementById('mode_label');
+const camera_btn = document.getElementById('camera_btn');
+const mute_btn = document.getElementById('mute_btn');
+const pause_mask = document.getElementById('pause_mask');
+const hint = document.getElementById('hint');
+
+const state = {
+    view_w: 0,
+    view_h: 0,
+    dpr: 1,
+    mode: 'demo',
+    paused: false,
+    time: 0,
+    last_now: 0,
+    trackers: {},
+    hands: [],
+    particles: [],
+    labels: [],
+    rings: [],
+    string_energy: new Array(NOTE_COUNT).fill(0),
+    landmarker: null,
+    stream: null,
+    last_video_time: -1,
+    pointer: { down: false, x: 0, y: 0 },
+};
+
+// ---------- 工具 ----------
+
+function clamp(value, low, high) {
+    return Math.max(low, Math.min(high, value));
+}
+
+function distance(a, b) {
+    return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+function smoothstep(t) {
+    const k = clamp(t, 0, 1);
+    return k * k * (3 - 2 * k);
+}
+
+function midi_to_freq(midi) {
+    return 440 * Math.pow(2, (midi - 69) / 12);
+}
+
+function midi_to_name(midi) {
+    return NOTE_NAMES[midi % 12] + (Math.floor(midi / 12) - 1);
+}
+
+function lane_bounds() {
+    return { top: state.view_h * PLAY_TOP, bottom: state.view_h * PLAY_BOTTOM };
+}
+
+function lane_y(lane) {
+    const { top, bottom } = lane_bounds();
+    return bottom - (lane + 0.5) / NOTE_COUNT * (bottom - top);
+}
+
+function lane_at(y) {
+    const { top, bottom } = lane_bounds();
+    const fraction = clamp((bottom - y) / (bottom - top), 0, 0.9999);
+    return Math.floor(fraction * NOTE_COUNT);
+}
+
+// ---------- 声音：Karplus-Strong 拨弦合成，主旋律加一点失真像电吉他 ----------
+
+class AudioEngine {
+    constructor() {
+        this.ctx = null;
+        this.muted = false;
+        this.buffers = new Map();
+    }
+
+    ensure() {
+        if (this.ctx) {
+            if (this.ctx.state === 'suspended') {
+                this.ctx.resume();
+            }
+            return;
+        }
+        const AudioCtor = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtor) {
+            return;
+        }
+        this.ctx = new AudioCtor();
+        this.master = this.ctx.createGain();
+        this.master.gain.value = this.muted ? 0 : 0.8;
+        const compressor = this.ctx.createDynamicsCompressor();
+        compressor.threshold.value = -16;
+        compressor.ratio.value = 4;
+        this.master.connect(compressor).connect(this.ctx.destination);
+
+        this.reverb = this.ctx.createConvolver();
+        this.reverb.buffer = this.make_impulse(2.4);
+        const reverb_gain = this.ctx.createGain();
+        reverb_gain.gain.value = 0.32;
+        this.reverb.connect(reverb_gain).connect(this.master);
+
+        this.echo = this.ctx.createDelay(1);
+        this.echo.delayTime.value = 60 / DEMO_BPM * 0.75;
+        const echo_feedback = this.ctx.createGain();
+        echo_feedback.gain.value = 0.28;
+        const echo_gain = this.ctx.createGain();
+        echo_gain.gain.value = 0.22;
+        this.echo.connect(echo_feedback).connect(this.echo);
+        this.echo.connect(echo_gain).connect(this.master);
+
+        this.drive = this.ctx.createWaveShaper();
+        const curve = new Float32Array(1024);
+        for (let i = 0; i < curve.length; i++) {
+            const x = i / (curve.length - 1) * 2 - 1;
+            curve[i] = Math.tanh(2.4 * x) / Math.tanh(2.4);
+        }
+        this.drive.curve = curve;
+    }
+
+    make_impulse(seconds) {
+        const rate = this.ctx.sampleRate;
+        const length = Math.floor(rate * seconds);
+        const impulse = this.ctx.createBuffer(2, length, rate);
+        for (let channel = 0; channel < 2; channel++) {
+            const data = impulse.getChannelData(channel);
+            for (let i = 0; i < length; i++) {
+                data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / length, 3);
+            }
+        }
+        return impulse;
+    }
+
+    // 拨弦波形：噪声填满延迟线，反复取相邻两点平均并衰减，低音延音长、高音短
+    pluck_buffer(freq, brightness) {
+        const key = `${freq.toFixed(2)}_${brightness}`;
+        if (this.buffers.has(key)) {
+            return this.buffers.get(key);
+        }
+        const rate = this.ctx.sampleRate;
+        const seconds = 2.6;
+        const length = Math.floor(rate * seconds);
+        const buffer = this.ctx.createBuffer(1, length, rate);
+        const data = buffer.getChannelData(0);
+        const period = Math.max(2, Math.round(rate / freq));
+        const ring = new Float32Array(period);
+        let filtered = 0;
+        for (let i = 0; i < period; i++) {
+            filtered += ((Math.random() * 2 - 1) - filtered) * brightness;
+            ring[i] = filtered;
+        }
+        const t60 = clamp(3.2 - freq / 260, 1.2, 3);
+        const decay = Math.pow(0.001, 1 / (freq * t60));
+        let index = 0;
+        let peak = 0;
+        for (let i = 0; i < length; i++) {
+            const next = (index + 1) % period;
+            const value = ring[index];
+            data[i] = value;
+            ring[index] = (value + ring[next]) * 0.5 * decay;
+            index = next;
+            peak = Math.max(peak, Math.abs(value));
+        }
+        const fade = Math.floor(rate * 0.05);
+        for (let i = 0; i < length; i++) {
+            const tail = i > length - fade ? (length - i) / fade : 1;
+            data[i] = data[i] / (peak || 1) * 0.9 * tail;
+        }
+        this.buffers.set(key, buffer);
+        return buffer;
+    }
+
+    pluck(freq, voice, velocity) {
+        if (!this.ctx || this.muted) {
+            return;
+        }
+        const is_bass = voice === 'bass';
+        const source = this.ctx.createBufferSource();
+        source.buffer = this.pluck_buffer(freq, is_bass ? 0.35 : 0.8);
+        const gain = this.ctx.createGain();
+        gain.gain.value = (is_bass ? 0.75 : 0.5) * velocity;
+        const tone = this.ctx.createBiquadFilter();
+        tone.type = 'lowpass';
+        tone.frequency.value = is_bass ? 1100 : 3600;
+        source.connect(gain);
+        if (is_bass) {
+            gain.connect(tone);
+        } else {
+            gain.connect(this.drive);
+            this.drive.connect(tone);
+        }
+        tone.connect(this.master);
+        tone.connect(this.reverb);
+        if (!is_bass) {
+            tone.connect(this.echo);
+        }
+        source.start();
+    }
+
+    set_muted(muted) {
+        this.muted = muted;
+        if (this.master) {
+            this.master.gain.value = muted ? 0 : 0.8;
+        }
+    }
+}
+
+const audio = new AudioEngine();
+
+// ---------- 手的捏合识别：同一套逻辑处理摄像头的真手和演示里的手 ----------
+
+function get_tracker(role) {
+    if (!state.trackers[role]) {
+        state.trackers[role] = { pinched: false, lane: -1, trail: [], smooth: null, missing: 0, points: null };
+    }
+    return state.trackers[role];
+}
+
+function voice_note(role, lane) {
+    const midi = NOTE_MIDI[lane] - (role === 'bass' ? 12 : 0);
+    return { midi, freq: midi_to_freq(midi), name: midi_to_name(midi) };
+}
+
+function trigger_note(role, lane, point, is_strum) {
+    const note = voice_note(role, lane);
+    audio.pluck(note.freq, role === 'bass' ? 'bass' : 'lead', is_strum ? 0.75 : 1);
+    state.string_energy[lane] = 1;
+    spawn_sparks(point.x, point.y, ROLE_COLORS[role], is_strum ? 16 : 38);
+    state.rings.push({ x: point.x, y: point.y, age: 0, color: ROLE_COLORS[role] });
+    state.labels.push({ x: point.x, y: point.y, age: 0, text: note.name, color: ROLE_COLORS[role] });
+}
+
+function update_hand(role, raw_points) {
+    const tracker = get_tracker(role);
+    tracker.missing = 0;
+    // 关节点做一点平滑，减少摄像头识别的抖动
+    if (!tracker.smooth) {
+        tracker.smooth = raw_points.map((p) => ({ x: p.x, y: p.y }));
+    } else {
+        tracker.smooth.forEach((p, i) => {
+            p.x += (raw_points[i].x - p.x) * SMOOTHING;
+            p.y += (raw_points[i].y - p.y) * SMOOTHING;
+        });
+    }
+    const points = tracker.smooth;
+    tracker.points = points;
+    const palm = Math.max(1, distance(points[0], points[9]));
+    const ratio = distance(points[4], points[8]) / palm;
+    const pinch_point = { x: (points[4].x + points[8].x) / 2, y: (points[4].y + points[8].y) / 2 };
+    tracker.pinch_point = pinch_point;
+    tracker.pinch_ratio = ratio;
+
+    if (!tracker.pinched && ratio < PINCH_ON) {
+        tracker.pinched = true;
+        tracker.lane = lane_at(pinch_point.y);
+        trigger_note(role, tracker.lane, pinch_point, false);
+    } else if (tracker.pinched && ratio > PINCH_OFF) {
+        tracker.pinched = false;
+        tracker.lane = -1;
+    } else if (tracker.pinched) {
+        // 捏住上下移动，跨到新的弦就再弹一次，形成连奏
+        const lane = lane_at(pinch_point.y);
+        if (lane !== tracker.lane) {
+            const step = lane > tracker.lane ? 1 : -1;
+            for (let l = tracker.lane + step; l !== lane + step; l += step) {
+                trigger_note(role, l, { x: pinch_point.x, y: lane_y(l) }, true);
+            }
+            tracker.lane = lane;
+        }
+    }
+    if (tracker.pinched) {
+        tracker.trail.push({ x: pinch_point.x, y: pinch_point.y });
+        if (tracker.trail.length > TRAIL_LENGTH) {
+            tracker.trail.shift();
+        }
+    } else if (tracker.trail.length) {
+        tracker.trail.shift();
+    }
+}
+
+function mark_missing(seen_roles) {
+    for (const [role, tracker] of Object.entries(state.trackers)) {
+        if (seen_roles.includes(role)) {
+            continue;
+        }
+        tracker.missing++;
+        if (tracker.trail.length) {
+            tracker.trail.shift();
+        }
+        if (tracker.missing > MISSING_FRAMES_LIMIT) {
+            tracker.pinched = false;
+            tracker.lane = -1;
+            tracker.smooth = null;
+            tracker.points = null;
+        }
+    }
+}
+
+// ---------- 自动演示：按曲谱生成两只手的动作 ----------
+
+function synth_hand(wrist_x, wrist_y, unit, pinch, tilt, mirror) {
+    const cos = Math.cos(tilt);
+    const sin = Math.sin(tilt);
+    return OPEN_HAND.map((open, i) => {
+        const closed = PINCH_HAND[i];
+        let x = open[0] + (closed[0] - open[0]) * pinch;
+        const y = open[1] + (closed[1] - open[1]) * pinch;
+        if (mirror) {
+            x = -x;
+        }
+        return { x: wrist_x + (x * cos - y * sin) * unit, y: wrist_y + (x * sin + y * cos) * unit };
+    });
+}
+
+function demo_events(score, time) {
+    const beat_seconds = 60 / DEMO_BPM;
+    const loop_seconds = DEMO_LOOP_BEATS * beat_seconds;
+    const loop_index = Math.floor(time / loop_seconds);
+    const events = [];
+    for (let k = loop_index - 1; k <= loop_index + 1; k++) {
+        for (const item of score) {
+            events.push({
+                start: (k * DEMO_LOOP_BEATS + item.beat) * beat_seconds,
+                duration: (item.beats || 0) * beat_seconds,
+                lane: item.lane,
+                to: item.to === undefined ? item.lane : item.to,
+            });
+        }
+    }
+    return events;
+}
+
+// 捏合点的高度：按关键帧平滑移动；捏合程度：每个音前 0.1 秒捏紧，弹完 0.1 秒松开。
+// 手要等手指松开后才移向下一根弦，否则还捏着就划过别的弦，会多弹出音
+function demo_pose(score, time) {
+    const events = demo_events(score, time);
+    const keys = [];
+    let pinch = 0;
+    for (const e of events) {
+        const hold_end = e.start + Math.max(e.duration, 0.06);
+        keys.push({ t: e.start - 0.06, lane: e.lane });
+        keys.push({ t: e.start, lane: e.lane });
+        keys.push({ t: e.start + e.duration + 0.001, lane: e.to });
+        keys.push({ t: hold_end + 0.06, lane: e.to });
+        let amount = 0;
+        if (time >= e.start - 0.1 && time < e.start) {
+            amount = smoothstep((time - (e.start - 0.1)) / 0.1);
+        } else if (time >= e.start && time <= hold_end) {
+            amount = 1;
+        } else if (time > hold_end && time < hold_end + 0.1) {
+            amount = 1 - smoothstep((time - hold_end) / 0.1);
+        }
+        pinch = Math.max(pinch, amount);
+    }
+    keys.sort((a, b) => a.t - b.t);
+    let lane_pos = keys[0].lane;
+    for (let i = 0; i < keys.length - 1; i++) {
+        const a = keys[i];
+        const b = keys[i + 1];
+        if (time >= a.t && time <= b.t) {
+            const span = Math.max(0.001, b.t - a.t);
+            lane_pos = a.lane + (b.lane - a.lane) * smoothstep((time - a.t) / span);
+            break;
+        }
+    }
+    return { lane_pos, pinch };
+}
+
+function lane_pos_y(lane_pos) {
+    const { top, bottom } = lane_bounds();
+    return bottom - (lane_pos + 0.5) / NOTE_COUNT * (bottom - top);
+}
+
+function demo_hands(time) {
+    const unit = Math.min(state.view_w * 0.24, state.view_h * 0.14);
+    const hands = [];
+    const voices = [
+        { role: 'bass', score: DEMO_BASS, x: 0.3, mirror: true, sway: 0 },
+        { role: 'lead', score: DEMO_LEAD, x: 0.68, mirror: false, sway: 1.7 },
+    ];
+    for (const voice of voices) {
+        const pose = demo_pose(voice.score, time);
+        const target_y = lane_pos_y(pose.lane_pos);
+        const offset_x = (voice.mirror ? -PINCH_POINT_OFFSET[0] : PINCH_POINT_OFFSET[0]) * unit;
+        const pinch_x = state.view_w * voice.x + Math.sin(time * 1.1 + voice.sway) * state.view_w * 0.03;
+        const tilt = Math.sin(time * 0.9 + voice.sway) * 0.08;
+        hands.push({
+            role: voice.role,
+            points: synth_hand(pinch_x - offset_x, target_y - PINCH_POINT_OFFSET[1] * unit, unit, pose.pinch, tilt, voice.mirror),
+        });
+    }
+    return hands;
+}
+
+// 鼠标或手指按住当作一只捏合的手
+function pointer_hand() {
+    const unit = Math.min(state.view_w * 0.24, state.view_h * 0.14);
+    const p = state.pointer;
+    const pinch = p.down ? 1 : 0;
+    return {
+        role: 'touch',
+        points: synth_hand(p.x - PINCH_POINT_OFFSET[0] * unit, p.y - PINCH_POINT_OFFSET[1] * unit, unit, pinch, 0, false),
+    };
+}
+
+// ---------- 摄像头模式 ----------
+
+async function start_camera() {
+    audio.ensure();
+    if (location.protocol === 'file:') {
+        start_note.textContent = '摄像头模式要通过本地服务器打开：双击 vibe_replicas 文件夹里的 start_server.command，再点作品目录页里的「指尖琴」。';
+        return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+        start_note.textContent = '这个浏览器不支持摄像头，先看自动演示吧。';
+        return;
+    }
+    try {
+        if (!state.landmarker) {
+            start_note.textContent = '正在加载手部识别…';
+            const vision = await import(`${VENDOR_DIR}/vision_bundle.mjs`);
+            const fileset = await vision.FilesetResolver.forVisionTasks(`${VENDOR_DIR}/wasm`);
+            const create = (delegate) => vision.HandLandmarker.createFromOptions(fileset, {
+                baseOptions: { modelAssetPath: `${VENDOR_DIR}/models/hand_landmarker.task`, delegate },
+                runningMode: 'VIDEO',
+                numHands: 2,
+            });
+            state.landmarker = await create('GPU').catch(() => create('CPU'));
+        }
+        start_note.textContent = '正在打开摄像头…';
+        if (!state.stream) {
+            state.stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
+            video.srcObject = state.stream;
+            await video.play();
+        }
+        set_mode('camera');
+        start_panel.style.display = 'none';
+        start_note.textContent = '';
+    } catch (error) {
+        start_note.textContent = `摄像头没打开（${error.name || error.message}），可以先看自动演示。`;
+    }
+}
+
+function video_layout() {
+    const vw = video.videoWidth || 1280;
+    const vh = video.videoHeight || 720;
+    const scale = Math.max(state.view_w / vw, state.view_h / vh);
+    const draw_w = vw * scale;
+    const draw_h = vh * scale;
+    return { draw_w, draw_h, off_x: (state.view_w - draw_w) / 2, off_y: (state.view_h - draw_h) / 2 };
+}
+
+function camera_hands(now) {
+    if (!state.landmarker || video.readyState < 2 || video.currentTime === state.last_video_time) {
+        return null;
+    }
+    state.last_video_time = video.currentTime;
+    const result = state.landmarker.detectForVideo(video, now);
+    const layout = video_layout();
+    // 画面左右镜像，像照镜子一样；按手在屏幕上的左右分配低音和旋律
+    const hands = result.landmarks.map((landmarks) => ({
+        points: landmarks.map((p) => ({ x: state.view_w - (layout.off_x + p.x * layout.draw_w), y: layout.off_y + p.y * layout.draw_h })),
+    }));
+    hands.sort((a, b) => a.points[0].x - b.points[0].x);
+    if (hands.length === 1) {
+        hands[0].role = hands[0].points[0].x < state.view_w / 2 ? 'bass' : 'lead';
+    } else if (hands.length === 2) {
+        hands[0].role = 'bass';
+        hands[1].role = 'lead';
+    }
+    return hands;
+}
+
+function set_mode(mode) {
+    state.mode = mode;
+    mode_label.textContent = mode === 'camera' ? '摄像头' : '自动演示';
+    camera_btn.textContent = mode === 'camera' ? '演示' : '摄像头';
+    for (const role of Object.keys(state.trackers)) {
+        delete state.trackers[role];
+    }
+}
+
+// ---------- 特效 ----------
+
+function spawn_sparks(x, y, color, count) {
+    for (let i = 0; i < count && state.particles.length < MAX_PARTICLES; i++) {
+        const angle = -Math.PI / 2 + (Math.random() - 0.5) * Math.PI * 1.6;
+        const speed = 120 + Math.random() * 320;
+        const life = 0.45 + Math.random() * 0.6;
+        state.particles.push({ x, y, vx: Math.cos(angle) * speed, vy: Math.sin(angle) * speed, life, max_life: life, color, size: 1 + Math.random() * 2.2 });
+    }
+}
+
+function update_effects(dt) {
+    for (const p of state.particles) {
+        p.vy += 520 * dt;
+        p.vx *= 1 - 1.5 * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.life -= dt;
+    }
+    state.particles = state.particles.filter((p) => p.life > 0);
+    for (const ring of state.rings) {
+        ring.age += dt;
+    }
+    state.rings = state.rings.filter((ring) => ring.age < 0.55);
+    for (const label of state.labels) {
+        label.age += dt;
+    }
+    state.labels = state.labels.filter((label) => label.age < 1.1);
+    for (let i = 0; i < NOTE_COUNT; i++) {
+        state.string_energy[i] = Math.max(0, state.string_energy[i] - dt * 1.4);
+    }
+}
+
+// ---------- 绘制 ----------
+
+function draw_background() {
+    if (state.mode === 'camera' && video.readyState >= 2) {
+        const layout = video_layout();
+        ctx.save();
+        ctx.translate(state.view_w, 0);
+        ctx.scale(-1, 1);
+        ctx.drawImage(video, layout.off_x, layout.off_y, layout.draw_w, layout.draw_h);
+        ctx.restore();
+        ctx.fillStyle = 'rgba(6, 8, 20, 0.58)';
+        ctx.fillRect(0, 0, state.view_w, state.view_h);
+        return;
+    }
+    const gradient = ctx.createRadialGradient(state.view_w / 2, state.view_h * 0.45, 0, state.view_w / 2, state.view_h * 0.45, Math.max(state.view_w, state.view_h) * 0.75);
+    gradient.addColorStop(0, '#161b3a');
+    gradient.addColorStop(0.55, '#0b0e22');
+    gradient.addColorStop(1, '#05060d');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, state.view_w, state.view_h);
+}
+
+// 每个音是一根横弦，被弹到时按驻波形状振动并发光
+function draw_strings() {
+    const font_size = clamp(state.view_h * 0.018, 10, 14);
+    ctx.font = `600 ${font_size}px -apple-system, "PingFang SC", sans-serif`;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    const margin = state.view_w * 0.04;
+    const left = margin;
+    const right = state.view_w - margin - font_size * 2.6;
+    for (let lane = 0; lane < NOTE_COUNT; lane++) {
+        const y = lane_y(lane);
+        const energy = state.string_energy[lane];
+        const amplitude = energy * energy * clamp(state.view_h * 0.012, 4, 10);
+        ctx.strokeStyle = `rgba(200, 210, 255, ${0.12 + energy * 0.6})`;
+        ctx.lineWidth = 1 + energy * 1.5;
+        ctx.beginPath();
+        const segments = 48;
+        for (let i = 0; i <= segments; i++) {
+            const u = i / segments;
+            const x = left + (right - left) * u;
+            const offset = amplitude * Math.sin(Math.PI * u) * Math.sin(state.time * 55 + lane);
+            if (i === 0) {
+                ctx.moveTo(x, y + offset);
+            } else {
+                ctx.lineTo(x, y + offset);
+            }
+        }
+        ctx.stroke();
+        ctx.fillStyle = `rgba(200, 210, 255, ${0.35 + energy * 0.65})`;
+        ctx.fillText(midi_to_name(NOTE_MIDI[lane]), state.view_w - margin, y);
+    }
+}
+
+function draw_trails() {
+    ctx.globalCompositeOperation = 'lighter';
+    for (const [role, tracker] of Object.entries(state.trackers)) {
+        const trail = tracker.trail;
+        if (trail.length < 2) {
+            continue;
+        }
+        for (const [width, alpha] of [[10, 0.12], [3, 0.7]]) {
+            ctx.strokeStyle = `rgba(${ROLE_COLORS[role]}, ${alpha})`;
+            ctx.lineWidth = width;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.beginPath();
+            trail.forEach((p, i) => (i === 0 ? ctx.moveTo(p.x, p.y) : ctx.lineTo(p.x, p.y)));
+            ctx.stroke();
+        }
+    }
+    ctx.globalCompositeOperation = 'source-over';
+}
+
+function draw_hands() {
+    for (const [role, tracker] of Object.entries(state.trackers)) {
+        const points = tracker.points;
+        if (!points || tracker.missing > MISSING_FRAMES_LIMIT) {
+            continue;
+        }
+        if (role === 'touch' && !state.pointer.down && !tracker.pinched) {
+            continue;
+        }
+        ctx.strokeStyle = 'rgba(255, 255, 255, 0.72)';
+        ctx.lineWidth = 2;
+        ctx.beginPath();
+        for (const [a, b] of HAND_EDGES) {
+            ctx.moveTo(points[a].x, points[a].y);
+            ctx.lineTo(points[b].x, points[b].y);
+        }
+        ctx.stroke();
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+        for (const p of points) {
+            ctx.beginPath();
+            ctx.arc(p.x, p.y, 2.6, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        // 拇指尖和食指尖越靠近越亮，提示「快捏上了」
+        const closeness = clamp(1 - (tracker.pinch_ratio - PINCH_ON) / 0.8, 0, 1);
+        for (const index of [4, 8]) {
+            ctx.fillStyle = `rgba(${ROLE_COLORS[role]}, ${0.4 + closeness * 0.6})`;
+            ctx.beginPath();
+            ctx.arc(points[index].x, points[index].y, 4 + closeness * 3, 0, Math.PI * 2);
+            ctx.fill();
+        }
+        if (tracker.pinched) {
+            const p = tracker.pinch_point;
+            const gradient = ctx.createLinearGradient(p.x, p.y - 90, p.x, p.y + 90);
+            gradient.addColorStop(0, `rgba(${ROLE_COLORS[role]}, 0)`);
+            gradient.addColorStop(0.5, `rgba(${ROLE_COLORS[role]}, 0.9)`);
+            gradient.addColorStop(1, `rgba(${ROLE_COLORS[role]}, 0)`);
+            ctx.strokeStyle = gradient;
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(p.x, p.y - 90);
+            ctx.lineTo(p.x, p.y + 90);
+            ctx.stroke();
+        }
+    }
+}
+
+function draw_effects() {
+    ctx.globalCompositeOperation = 'lighter';
+    for (const ring of state.rings) {
+        const k = ring.age / 0.55;
+        ctx.strokeStyle = `rgba(${ring.color}, ${(1 - k) * 0.8})`;
+        ctx.lineWidth = 2.5 * (1 - k) + 0.5;
+        ctx.beginPath();
+        ctx.arc(ring.x, ring.y, 8 + k * 60, 0, Math.PI * 2);
+        ctx.stroke();
+    }
+    for (const p of state.particles) {
+        const alpha = p.life / p.max_life;
+        ctx.strokeStyle = `rgba(${p.color}, ${alpha})`;
+        ctx.lineWidth = p.size;
+        ctx.beginPath();
+        ctx.moveTo(p.x, p.y);
+        ctx.lineTo(p.x - p.vx * 0.035, p.y - p.vy * 0.035);
+        ctx.stroke();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+
+    // 音名标签：弹出时放大一下，然后向上飘并淡出
+    const font_size = clamp(Math.min(state.view_w, state.view_h) * 0.05, 16, 24);
+    ctx.font = `800 ${font_size}px -apple-system, "PingFang SC", sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const label of state.labels) {
+        const k = label.age / 1.1;
+        const pop = label.age < 0.12 ? 1.35 - label.age / 0.12 * 0.35 : 1;
+        const x = label.x + 26;
+        const y = label.y - 30 - k * 46;
+        const width = ctx.measureText(label.text).width + font_size * 0.9;
+        const height = font_size * 1.45;
+        ctx.save();
+        ctx.globalAlpha = 1 - k * k;
+        ctx.translate(x, y);
+        ctx.scale(pop, pop);
+        ctx.fillStyle = 'rgba(10, 12, 26, 0.78)';
+        ctx.strokeStyle = `rgba(${label.color}, 0.95)`;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(-width / 2, -height / 2, width, height, height / 2);
+        ctx.fill();
+        ctx.stroke();
+        ctx.fillStyle = '#fff';
+        ctx.fillText(label.text, 0, 1);
+        ctx.restore();
+    }
+}
+
+function render() {
+    ctx.setTransform(state.dpr, 0, 0, state.dpr, 0, 0);
+    draw_background();
+    draw_strings();
+    draw_trails();
+    draw_hands();
+    draw_effects();
+}
+
+// ---------- 主循环 ----------
+
+function frame(now) {
+    requestAnimationFrame(frame);
+    const dt = state.last_now ? clamp((now - state.last_now) / 1000, 0, 0.05) : 0;
+    state.last_now = now;
+    if (state.paused) {
+        return;
+    }
+    state.time += dt;
+    let hands = null;
+    if (state.mode === 'camera') {
+        hands = camera_hands(now);
+    } else {
+        hands = demo_hands(state.time);
+    }
+    if (state.pointer.down || (state.trackers.touch && state.trackers.touch.pinched)) {
+        hands = (hands || []).concat(pointer_hand());
+    }
+    if (hands) {
+        for (const hand of hands) {
+            update_hand(hand.role, hand.points);
+        }
+        mark_missing(hands.map((hand) => hand.role));
+    }
+    update_effects(dt);
+    render();
+}
+
+// ---------- 交互 ----------
+
+function resize() {
+    state.view_w = window.innerWidth;
+    state.view_h = window.innerHeight;
+    state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(state.view_w * state.dpr);
+    canvas.height = Math.round(state.view_h * state.dpr);
+}
+
+function set_paused(paused) {
+    state.paused = paused;
+    pause_mask.style.display = paused ? 'flex' : 'none';
+}
+
+function set_muted(muted) {
+    audio.set_muted(muted);
+    mute_btn.setAttribute('aria-pressed', String(muted));
+    mute_btn.textContent = muted ? '已静音' : '静音';
+}
+
+function start_demo() {
+    audio.ensure();
+    set_mode('demo');
+    start_panel.style.display = 'none';
+}
+
+document.getElementById('start_camera_btn').addEventListener('click', start_camera);
+document.getElementById('start_demo_btn').addEventListener('click', start_demo);
+camera_btn.addEventListener('click', () => {
+    if (state.mode === 'camera') {
+        start_demo();
+    } else {
+        start_panel.style.display = 'flex';
+        start_camera();
+    }
+});
+mute_btn.addEventListener('click', () => set_muted(!audio.muted));
+
+canvas.addEventListener('pointerdown', (event) => {
+    audio.ensure();
+    if (state.paused) {
+        set_paused(false);
+        return;
+    }
+    state.pointer.down = true;
+    state.pointer.x = event.clientX;
+    state.pointer.y = event.clientY;
+    hint.style.opacity = '0';
+    canvas.setPointerCapture(event.pointerId);
+});
+canvas.addEventListener('pointermove', (event) => {
+    state.pointer.x = event.clientX;
+    state.pointer.y = event.clientY;
+});
+const release_pointer = () => {
+    state.pointer.down = false;
+};
+canvas.addEventListener('pointerup', release_pointer);
+canvas.addEventListener('pointercancel', release_pointer);
+pause_mask.addEventListener('pointerdown', () => set_paused(false));
+
+window.addEventListener('keydown', (event) => {
+    const key = event.key.toLowerCase();
+    if (key === 'm') {
+        audio.ensure();
+        set_muted(!audio.muted);
+    } else if (key === 'p') {
+        set_paused(!state.paused);
+    } else if (key === 'd') {
+        start_demo();
+    } else if (key === 'c') {
+        start_camera();
+    }
+});
+
+// 失去焦点或切到后台自动暂停
+window.addEventListener('blur', () => set_paused(true));
+document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+        set_paused(true);
+    }
+});
+window.addEventListener('resize', resize);
+
+resize();
+// 录屏用：?demo=1 直接进入演示，不显示开始面板
+if (new URLSearchParams(location.search).get('demo') === '1') {
+    start_panel.style.display = 'none';
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
